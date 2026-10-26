@@ -131,10 +131,29 @@ function M:open(kind)
     return self
   end
 
+  -- Opened from the directory of another instance's status, `Buffer.create` reuses that buffer and drops its
+  -- `on_detach`.
+  local name = "NeogitStatus"
+  local full_name = vim.fn.fnamemodify(name, ":p")
+  for _, other in pairs(instances) do
+    if
+      other ~= self
+      and other.buffer
+      and other.buffer:is_valid()
+      and vim.api.nvim_buf_get_name(other.buffer.handle) == full_name
+    then
+      Watcher.instance(other.root):unregister(other)
+      if other.prev_autochdir then
+        vim.o.autochdir = other.prev_autochdir
+      end
+      other.buffer = nil
+    end
+  end
+
   local mappings = config.get_reversed_status_maps()
 
   self.buffer = Buffer.create {
-    name = "NeogitStatus",
+    name = name,
     filetype = "NeogitStatus",
     cwd = self.cwd,
     context_highlight = not config.values.disable_context_highlighting and config.values.log_pager == nil,

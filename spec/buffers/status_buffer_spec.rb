@@ -477,6 +477,54 @@ RSpec.describe "Status Buffer", :git, :nvim do
     end
   end
 
+  describe "opening another repository's status while one is open" do
+    let(:worktree) { File.join(Dir.tmpdir, "worktree_test_#{SecureRandom.hex(4)}") }
+    let(:watched) do
+      <<~LUA
+        local watched = {}
+        for _, dir in ipairs { "#{Dir.pwd}", "#{worktree}" } do
+          if not vim.tbl_isempty(require("neogit.watcher").instance(dir).buffers) then
+            table.insert(watched, dir)
+          end
+        end
+        return table.concat(watched, ", ")
+      LUA
+    end
+
+    before do
+      raise "Failed to add worktree" unless system("git", "worktree", "add", "-q", "-b", "worktree-test", worktree)
+
+      nvim.lua(<<~LUA)
+        require("neogit.buffers.status").instance():close()
+        vim.o.autochdir = true
+        require("neogit").open()
+      LUA
+    end
+
+    after { FileUtils.rm_rf(worktree) }
+
+    it "on the same buffer, restores autochdir and stops watching once the status closes", :aggregate_failures do
+      # Neovim's cwd is still the first repository's: the status buffer's name resolves to the open one.
+      nvim.lua("vim.cmd.tabprevious(); require('neogit').open { cwd = '#{worktree}' }")
+      expect(nvim.lua(<<~LUA)).to be(true)
+        local handle = require("neogit.buffers.status").instance("#{worktree}").buffer.handle
+        return handle == vim.fn.bufnr("#{Dir.pwd}/NeogitStatus")
+      LUA
+
+      nvim.keys("q")
+
+      expect(nvim.lua("return vim.o.autochdir")).to be(true)
+      expect(nvim.lua(watched)).to eq("")
+    end
+
+    it "on another buffer, keeps the open status", :aggregate_failures do
+      nvim.lua("vim.cmd.tabprevious(); vim.cmd.tcd('#{worktree}'); require('neogit').open { cwd = '#{worktree}' }")
+
+      expect(nvim.lua("return require('neogit.buffers.status').instance('#{Dir.pwd}').buffer ~= nil")).to be(true)
+      expect(nvim.lua(watched)).to eq("#{Dir.pwd}, #{worktree}")
+    end
+  end
+
   describe "submodule navigation" do
     let(:submodule_path) { File.join("deps", "nested-submodule") }
     let(:submodule_repo_root) { File.expand_path(submodule_path) }

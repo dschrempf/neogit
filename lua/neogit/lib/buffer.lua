@@ -12,8 +12,7 @@ local Path = require("neogit.lib.path")
 
 ---@class Buffer
 ---@field handle number
----@field win_handle number
----@field header_win_handle number?
+---@field header_windows table<integer, integer> header float by the window it covers
 ---@field namespaces table
 ---@field autocmd_group number
 ---@field ui Ui
@@ -24,14 +23,56 @@ local Buffer = {
 }
 Buffer.__index = Buffer
 
+---@class BufferReturnTarget
+---@field buf integer the buffer the window showed before
+---@field cwd string the current directory then
+
+-- Window variable: by buffer handle, as a string, where closing that buffer returns the window to.
+local RETURN_TARGETS = "neogit_return_targets"
+
+---@param win integer
+---@param handle integer
+---@return BufferReturnTarget|nil
+local function return_target(win, handle)
+  return (vim.w[win][RETURN_TARGETS] or {})[tostring(handle)]
+end
+
+---@param win integer
+---@param handle integer
+---@param target BufferReturnTarget|nil
+local function set_return_target(win, handle, target)
+  local targets = vim.w[win][RETURN_TARGETS] or {}
+  targets[tostring(handle)] = target
+  vim.w[win][RETURN_TARGETS] = targets
+end
+
+-- By buffer handle: its header floats, shared by every `Buffer` for that handle until it unloads.
+---@type table<integer, table<integer, integer>>
+local header_windows = {}
+
+-- By namespace: the buffer whose `Highlights` namespace it is.
+---@type table<integer, integer>
+local highlight_namespaces = {}
+
+-- A window keeps its highlight namespace when it shows another buffer, even once Neogit's is wiped.
+api.nvim_create_autocmd("BufWinEnter", {
+  group = api.nvim_create_augroup("Neogit-buffer-windows", { clear = true }),
+  callback = function(args)
+    local win = api.nvim_get_current_win()
+    local owner = highlight_namespaces[api.nvim_get_hl_ns { winid = win }]
+    if owner and owner ~= args.buf then
+      api.nvim_win_set_hl_ns(win, 0)
+    end
+  end,
+})
+
 ---@param handle number
----@param win_handle number
 ---@return Buffer
-function Buffer:new(handle, win_handle)
+function Buffer:new(handle)
   local this = {
     autocmd_group = api.nvim_create_augroup("Neogit-augroup-" .. handle, { clear = true }),
     handle = handle,
-    win_handle = win_handle,
+    header_windows = header_windows[handle] or {},
     border = nil,
     kind = nil, -- how the buffer was opened. For more information look at the create function
     name = nil,
@@ -40,6 +81,7 @@ function Buffer:new(handle, win_handle)
     },
   }
 
+  header_windows[handle] = this.header_windows
   this.ui = Ui.new(this)
 
   setmetatable(this, self)
@@ -47,16 +89,42 @@ function Buffer:new(handle, win_handle)
   return this
 end
 
----@return number|nil
-function Buffer:focus()
-  local windows = fn.win_findbuf(self.handle)
+---@param win integer
+---@return boolean
+local function is_autocmd_window(win)
+  return fn.win_gettype(win) == "autocmd"
+end
 
-  if not windows or not windows[1] then
-    return nil
+--- The window showing the buffer: the current one, else one in the current tab page, else any.
+---@return integer|nil
+function Buffer:window()
+  local current = api.nvim_get_current_win()
+  if api.nvim_win_get_buf(current) == self.handle and not is_autocmd_window(current) then
+    return current
   end
 
-  fn.win_gotoid(windows[1])
-  return windows[1]
+  local tabpage = api.nvim_get_current_tabpage()
+  local elsewhere
+  for _, win in ipairs(fn.win_findbuf(self.handle)) do
+    if not is_autocmd_window(win) then
+      if api.nvim_win_get_tabpage(win) == tabpage then
+        return win
+      end
+      elsewhere = elsewhere or win
+    end
+  end
+
+  return elsewhere
+end
+
+---@return number|nil
+function Buffer:focus()
+  local win = self:window()
+  if win then
+    api.nvim_set_current_win(win)
+  end
+
+  return win
 end
 
 ---@return boolean
@@ -207,7 +275,7 @@ function Buffer:move_cursor(line)
   end
 
   -- pcall used in case the line is out of bounds
-  pcall(api.nvim_win_set_cursor, self.win_handle, position)
+  pcall(api.nvim_win_set_cursor, 0, position)
 end
 
 ---@param line nil|number|number[]
@@ -234,24 +302,54 @@ function Buffer:cursor_line()
   return api.nvim_win_get_cursor(0)[1]
 end
 
+--- Record, from `BufWinEnter`, the buffer the current window showed before this one.
+function Buffer:record_return_target()
+  local win = api.nvim_get_current_win()
+  local previous = fn.bufnr("#")
+  if is_autocmd_window(win) or previous == -1 or previous == self.handle then
+    return
+  end
+
+  -- Closing a buffer opened over this one: this one still returns where it did.
+  local over = return_target(win, previous)
+  if over and over.buf == self.handle then
+    return
+  end
+
+  set_return_target(win, self.handle, { buf = previous, cwd = vim.uv.cwd() })
+end
+
+--- Show in WIN the buffer it showed before this one, in the directory it had then.
+---@param win integer
+---@return boolean shown false where there is none
+function Buffer:return_from(win)
+  local target = return_target(win, self.handle)
+  if not target then
+    return false
+  end
+
+  api.nvim_win_call(win, function()
+    api.nvim_set_current_dir(target.cwd)
+  end)
+  local shown = api.nvim_buf_is_valid(target.buf) and pcall(api.nvim_win_set_buf, win, target.buf)
+
+  -- Only now: showing the target reads it (`record_return_target`).
+  if api.nvim_win_is_valid(win) then
+    set_return_target(win, self.handle, nil)
+  end
+
+  return shown
+end
+
 function Buffer:close(force)
   if force == nil then
     force = false
   end
 
   if self.kind == "replace" then
-    if self.old_cwd then
-      api.nvim_set_current_dir(self.old_cwd)
-      self.old_cwd = nil
-    end
-
-    if self.old_buf and api.nvim_buf_is_valid(self.old_buf) then
-      local ok = pcall(api.nvim_win_set_buf, self.win_handle, self.old_buf)
-      if not ok then
-        vim.cmd.enew()
-      end
-    else
-      vim.cmd.enew()
+    local win = self:window()
+    if win and not self:return_from(win) then
+      api.nvim_win_call(win, vim.cmd.enew)
     end
     return
   end
@@ -290,15 +388,7 @@ function Buffer:hide()
     vim.cmd("silent! 1only")
     vim.cmd("try | tabn # | catch /.*/ | tabp | endtry")
   elseif self.kind == "replace" then
-    if self.old_cwd then
-      api.nvim_set_current_dir(self.old_cwd)
-      self.old_cwd = nil
-    end
-
-    if self.old_buf and api.nvim_buf_is_loaded(self.old_buf) then
-      api.nvim_set_current_buf(self.old_buf)
-      self.old_buf = nil
-    end
+    self:return_from(api.nvim_get_current_win())
   else
     util.safe_win_close(0, true)
   end
@@ -311,10 +401,8 @@ function Buffer.is_open(instance)
 end
 
 function Buffer:is_visible()
-  local buffer_in_window = #fn.win_findbuf(self.handle) > 0
-  local window_in_tabpage = vim.tbl_contains(api.nvim_tabpage_list_wins(0), self.win_handle)
-
-  return buffer_in_window and window_in_tabpage
+  local win = self:window()
+  return win ~= nil and api.nvim_win_get_tabpage(win) == api.nvim_get_current_tabpage()
 end
 
 ---@return number
@@ -340,8 +428,6 @@ function Buffer:show()
   local function open()
     local win
     if self.kind == "replace" then
-      self.old_buf = api.nvim_get_current_buf()
-      self.old_cwd = vim.uv.cwd()
       api.nvim_set_current_buf(self.handle)
       win = api.nvim_get_current_win()
     elseif self.kind == "tab" then
@@ -439,7 +525,6 @@ function Buffer:show()
     end
   end
 
-  self.win_handle = win
   return win
 end
 
@@ -467,8 +552,9 @@ function Buffer:get_option(name)
 end
 
 function Buffer:get_window_option(name)
-  if self.win_handle ~= nil then
-    return api.nvim_get_option_value(name, { win = self.win_handle })
+  local win = self:window()
+  if win then
+    return api.nvim_get_option_value(name, { win = win })
   end
 end
 
@@ -483,9 +569,11 @@ function Buffer:set_buffer_option(name, value)
   end
 end
 
-function Buffer:set_window_option(name, value)
-  if self.win_handle ~= nil then
-    api.nvim_set_option_value(name, value, { scope = "local", win = self.win_handle })
+---@param win? integer the buffer's window by default
+function Buffer:set_window_option(name, value, win)
+  win = win or self:window()
+  if win then
+    api.nvim_set_option_value(name, value, { scope = "local", win = win })
   end
 end
 
@@ -578,9 +666,10 @@ function Buffer:call(f, ...)
 end
 
 function Buffer:win_call(f, ...)
-  if self.win_handle and api.nvim_win_is_valid(self.win_handle) then
+  local win = self:window()
+  if win then
     local args = { ... }
-    api.nvim_win_call(self.win_handle, function()
+    api.nvim_win_call(win, function()
       f(unpack(args))
     end)
   end
@@ -611,7 +700,10 @@ function Buffer:close_terminal_channel()
 end
 
 function Buffer:win_exec(cmd)
-  fn.win_execute(self.win_handle, cmd)
+  local win = self:window()
+  if win then
+    fn.win_execute(win, cmd)
+  end
 end
 
 function Buffer:exists()
@@ -634,11 +726,21 @@ function Buffer:line_count()
 end
 
 function Buffer:resize_header()
-  if not self.header_win_handle then
-    return
+  for win, header in pairs(self.header_windows) do
+    if api.nvim_win_is_valid(win) and api.nvim_win_is_valid(header) then
+      api.nvim_win_set_width(header, fn.winwidth(win))
+    end
   end
+end
 
-  api.nvim_win_set_width(self.header_win_handle, fn.winwidth(self.win_handle))
+--- Close the header floats of windows that no longer show the buffer.
+function Buffer:close_stale_headers()
+  for win, header in pairs(self.header_windows) do
+    if not (api.nvim_win_is_valid(win) and api.nvim_win_get_buf(win) == self.handle) then
+      pcall(api.nvim_win_close, header, true)
+      self.header_windows[win] = nil
+    end
+  end
 end
 
 ---@param text string
@@ -651,31 +753,10 @@ function Buffer:set_header(text, scroll)
     virt_lines_above = true,
   })
 
-  -- Create a new buffer with the header text
-  local buf = api.nvim_create_buf(false, true)
-  api.nvim_buf_set_lines(buf, 0, -1, false, { (" %s"):format(text) })
-  vim.bo[buf].undolevels = -1
-  vim.bo[buf].bufhidden = "wipe"
-  vim.bo[buf].modified = false
-
-  -- Display the buffer in a floating window
-  local winid = api.nvim_open_win(buf, false, {
-    relative = "win",
-    win = self.win_handle,
-    width = fn.winwidth(self.win_handle),
-    height = 1,
-    row = 0,
-    col = 0,
-    focusable = false,
-    style = "minimal",
-    noautocmd = true,
-    border = "none",
-  })
-  vim.wo[winid].wrap = false
-  vim.wo[winid].winhl = "NormalFloat:NeogitFloatHeader"
-
-  fn.matchadd("NeogitFloatHeaderHighlight", [[\v\<cr\>|\<esc\>]], 100, -1, { window = winid })
-  self.header_win_handle = winid
+  local win = self:window()
+  if win then
+    self:open_header(win, text)
+  end
 
   if scroll then
     -- Log view doesn't need scroll because the top line is blank... Because it can't be a fold or the view doesn't work.
@@ -693,6 +774,56 @@ function Buffer:set_header(text, scroll)
     buffer = self.handle,
     group = self.autocmd_group,
   })
+
+  -- Deferred: while a window is closed, `BufWinLeave` runs in another one.
+  local close_stale_headers = vim.schedule_wrap(function()
+    self:close_stale_headers()
+  end)
+  api.nvim_create_autocmd("BufWinLeave", {
+    callback = close_stale_headers,
+    buffer = self.handle,
+    group = self.autocmd_group,
+  })
+  -- Any buffer: one replacing this one in a window that is not its last fires no `BufWinLeave`.
+  api.nvim_create_autocmd({ "BufWinEnter", "WinClosed" }, {
+    callback = close_stale_headers,
+    group = self.autocmd_group,
+  })
+end
+
+--- Float the header TEXT over the top of WIN.
+---@param win integer
+---@param text string
+function Buffer:open_header(win, text)
+  if self.header_windows[win] then
+    pcall(api.nvim_win_close, self.header_windows[win], true)
+  end
+
+  -- Create a new buffer with the header text
+  local buf = api.nvim_create_buf(false, true)
+  api.nvim_buf_set_lines(buf, 0, -1, false, { (" %s"):format(text) })
+  vim.bo[buf].undolevels = -1
+  vim.bo[buf].bufhidden = "wipe"
+  vim.bo[buf].modified = false
+
+  -- Display the buffer in a floating window
+  local winid = api.nvim_open_win(buf, false, {
+    relative = "win",
+    win = win,
+    width = fn.winwidth(win),
+    height = 1,
+    row = 0,
+    col = 0,
+    focusable = false,
+    style = "minimal",
+    noautocmd = true,
+    border = "none",
+  })
+  vim.wo[winid].wrap = false
+  vim.wo[winid].winhl = "NormalFloat:NeogitFloatHeader"
+
+  fn.matchadd("NeogitFloatHeaderHighlight", [[\v\<cr\>|\<esc\>]], 100, -1, { window = winid })
+  self.header_windows[win] = winid
 end
 
 ---@class BufferConfig
@@ -794,6 +925,14 @@ function Buffer.create(config)
     end
   end
 
+  api.nvim_create_autocmd("BufWinEnter", {
+    callback = function()
+      buffer:record_return_target()
+    end,
+    buffer = buffer.handle,
+    group = buffer.autocmd_group,
+  })
+
   local win
   if config.open ~= false then
     logger.debug("KIND " .. buffer.kind)
@@ -810,21 +949,22 @@ function Buffer.create(config)
   if win then
     logger.debug("[BUFFER:" .. buffer.handle .. "] Setting window options")
 
-    buffer:set_window_option("foldenable", true)
-    buffer:set_window_option("foldlevel", 99)
-    buffer:set_window_option("foldminlines", 0)
-    buffer:set_window_option("foldtext", "")
-    buffer:set_window_option("statuscolumn", "")
-    buffer:set_window_option("foldcolumn", "0")
-    buffer:set_window_option("listchars", "")
-    buffer:set_window_option("list", false)
+    buffer:set_window_option("foldenable", true, win)
+    buffer:set_window_option("foldlevel", 99, win)
+    buffer:set_window_option("foldminlines", 0, win)
+    buffer:set_window_option("foldtext", "", win)
+    buffer:set_window_option("statuscolumn", "", win)
+    buffer:set_window_option("foldcolumn", "0", win)
+    buffer:set_window_option("listchars", "", win)
+    buffer:set_window_option("list", false, win)
 
-    buffer:call(function()
+    api.nvim_win_call(win, function()
       vim.opt_local.fillchars:append("fold: ")
     end)
 
     local hl_ns = buffer:create_namespace("Highlights")
-    vim.api.nvim_win_set_hl_ns(buffer.win_handle, hl_ns)
+    highlight_namespaces[hl_ns] = buffer.handle
+    vim.api.nvim_win_set_hl_ns(win, hl_ns)
     vim.api.nvim_set_hl(hl_ns, "Folded", { bg = "NONE", fg = "NONE" })
     vim.api.nvim_set_hl(hl_ns, "FoldedNC", { bg = "NONE", fg = "NONE" })
     vim.api.nvim_set_hl(hl_ns, "FoldColumn", { link = "NeogitFoldColumn" })
@@ -837,19 +977,22 @@ function Buffer.create(config)
     vim.api.nvim_set_hl(hl_ns, "CursorLine", { link = "NeogitCursorLine" })
 
     if (config.disable_line_numbers == nil) or config.disable_line_numbers then
-      buffer:set_window_option("number", false)
+      buffer:set_window_option("number", false, win)
     end
 
     if (config.disable_relative_line_numbers == nil) or config.disable_relative_line_numbers then
-      buffer:set_window_option("relativenumber", false)
+      buffer:set_window_option("relativenumber", false, win)
     end
 
-    buffer:set_window_option("spell", config.spell_check or false)
-    buffer:set_window_option("wrap", false)
-    buffer:set_window_option("foldmethod", "manual")
-
+    buffer:set_window_option("spell", config.spell_check or false, win)
+    buffer:set_window_option("wrap", false, win)
+    buffer:set_window_option("foldmethod", "manual", win)
     -- TODO: Need to find a way to turn this off properly when unloading plugin
     -- buffer:set_window_option("winfixbuf", true)
+
+    if config.foldmarkers then
+      buffer:set_window_option("signcolumn", "auto", win)
+    end
   end
 
   if config.filetype then
@@ -887,27 +1030,26 @@ function Buffer.create(config)
     end)
   end
 
-  api.nvim_buf_attach(buffer.handle, false, {
-    on_detach = function()
-      logger.debug("[BUFFER:" .. buffer.handle .. "] Setting up on_detach callback")
-
+  -- In the buffer's group, which the next `create` for this buffer replaces.
+  api.nvim_create_autocmd("BufUnload", {
+    callback = function()
       if config.on_detach then
         logger.debug("[BUFFER:" .. buffer.handle .. "] Running on_detach")
         config.on_detach(buffer)
       end
 
-      if config.autocmds or config.user_autocmds then
-        logger.debug("[BUFFER:" .. buffer.handle .. "] Clearing autocmd group")
-        pcall(api.nvim_del_augroup_by_id, buffer.autocmd_group)
-      end
+      logger.debug("[BUFFER:" .. buffer.handle .. "] Clearing autocmd group")
+      pcall(api.nvim_del_augroup_by_id, buffer.autocmd_group)
 
-      if buffer.header_win_handle ~= nil then
-        vim.schedule(function()
-          logger.debug("[BUFFER:" .. buffer.handle .. "] Closing header window")
-          pcall(api.nvim_win_close, buffer.header_win_handle, true)
-        end)
-      end
+      header_windows[buffer.handle] = nil
+      vim.schedule(function()
+        logger.debug("[BUFFER:" .. buffer.handle .. "] Closing header windows")
+        buffer:close_stale_headers()
+      end)
     end,
+    buffer = buffer.handle,
+    group = buffer.autocmd_group,
+    once = true,
   })
 
   if config.context_highlight then
@@ -986,8 +1128,6 @@ function Buffer.create(config)
   end
 
   if config.foldmarkers then
-    buffer:set_window_option("signcolumn", "auto")
-
     logger.debug("[BUFFER:" .. buffer.handle .. "] Setting up foldmarkers")
     buffer:create_namespace("FoldSigns")
     buffer:set_decorations("FoldSigns", {
@@ -1031,6 +1171,29 @@ function Buffer.create(config)
     buffer:win_exec("lcd " .. fn.fnameescape(config.cwd))
   end
 
+  if win then
+    -- Any other window showing the buffer later: Neovim restores the window options and folds it had for the buffer, or
+    -- copies them from a window showing it, but none of these.
+    api.nvim_create_autocmd("BufWinEnter", {
+      callback = function()
+        local other = api.nvim_get_current_win()
+        if is_autocmd_window(other) then
+          return
+        end
+
+        api.nvim_win_set_hl_ns(other, buffer:create_namespace("Highlights"))
+        if config.header then
+          buffer:open_header(other, config.header)
+        end
+        if config.cwd then
+          fn.win_execute(other, "lcd " .. fn.fnameescape(config.cwd))
+        end
+      end,
+      buffer = buffer.handle,
+      group = buffer.autocmd_group,
+    })
+  end
+
   return buffer
 end
 
@@ -1053,9 +1216,7 @@ function Buffer.from_name(name)
     api.nvim_buf_set_name(buffer_handle, name)
   end
 
-  local window_handle = fn.win_findbuf(buffer_handle)
-
-  return Buffer:new(buffer_handle, window_handle[1])
+  return Buffer:new(buffer_handle)
 end
 
 return Buffer
