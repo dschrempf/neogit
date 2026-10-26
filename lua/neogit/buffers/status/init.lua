@@ -131,6 +131,17 @@ function M:open(kind)
     return self
   end
 
+  kind = kind or config.values.kind or "tab"
+
+  if self.buffer and self.buffer:is_valid() then
+    logger.debug("[STATUS] Showing the kept buffer")
+    if not self.buffer:window() then
+      self.buffer.kind = kind
+    end
+    self.buffer:show()
+    return self
+  end
+
   -- Opened from the directory of another instance's status, `Buffer.create` reuses that buffer and drops its
   -- `on_detach`.
   local name = "NeogitStatus"
@@ -143,9 +154,7 @@ function M:open(kind)
       and vim.api.nvim_buf_get_name(other.buffer.handle) == full_name
     then
       Watcher.instance(other.root):unregister(other)
-      if other.prev_autochdir then
-        vim.o.autochdir = other.prev_autochdir
-      end
+      other:restore_autochdir()
       other.buffer = nil
     end
   end
@@ -155,20 +164,18 @@ function M:open(kind)
   self.buffer = Buffer.create {
     name = name,
     filetype = "NeogitStatus",
+    hidden = config.values.hidden_buffers,
     cwd = self.cwd,
     context_highlight = not config.values.disable_context_highlighting and config.values.log_pager == nil,
-    kind = kind or config.values.kind or "tab",
+    kind = kind,
     disable_line_numbers = config.values.disable_line_numbers,
     disable_relative_line_numbers = config.values.disable_relative_line_numbers,
     foldmarkers = not config.values.disable_signs,
     active_item_highlight = true,
     on_detach = function()
       Watcher.instance(self.root):unregister(self)
+      self:restore_autochdir()
       self.buffer = nil
-
-      if self.prev_autochdir then
-        vim.o.autochdir = self.prev_autochdir
-      end
     end,
     --stylua: ignore start
     mappings = {
@@ -265,8 +272,7 @@ function M:open(kind)
     --stylua: ignore end
     user_mappings = config.get_user_mappings("status"),
     initialize = function()
-      self.prev_autochdir = vim.o.autochdir
-      vim.o.autochdir = false
+      self:suspend_autochdir()
     end,
     render = function()
       return ui.Status(git.repo.state, self.config)
@@ -290,14 +296,40 @@ function M:open(kind)
     },
     autocmds = {
       ["FocusGained"] = self:deferred_refresh("focused", 10),
+      -- After the first window: `initialize` and `after` cover that one.
+      ["BufWinEnter"] = function()
+        self:suspend_autochdir()
+        Watcher.instance(self.root):register(self)
+        self:dispatch_refresh(nil, "shown")
+      end,
+      -- The last window stops showing it.
+      ["BufWinLeave"] = function()
+        Watcher.instance(self.root):unregister(self)
+        self:restore_autochdir()
+      end,
     },
   }
 
   return self
 end
 
+function M:suspend_autochdir()
+  self.prev_autochdir = self.prev_autochdir or vim.o.autochdir
+  vim.o.autochdir = false
+end
+
+function M:restore_autochdir()
+  if self.prev_autochdir then
+    vim.o.autochdir = true
+  end
+  self.prev_autochdir = nil
+end
+
 function M:close()
-  if self.buffer then
+  if self.buffer and self.buffer:is_kept() then
+    logger.debug("[STATUS] Hiding Buffer")
+    self.buffer:close()
+  elseif self.buffer then
     self.fold_state = self.buffer.ui:get_fold_state()
     self.cursor_state = self.buffer:cursor_line()
     self.view_state = self.buffer:save_view()
@@ -357,6 +389,12 @@ end
 function M:redraw(cursor, view)
   if not self.buffer then
     logger.debug("[STATUS] Buffer no longer exists - bail")
+    return
+  end
+
+  -- Rendering needs a window; showing the buffer again refreshes it.
+  if not self.buffer:window() then
+    logger.debug("[STATUS] Buffer hidden - bail")
     return
   end
 

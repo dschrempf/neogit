@@ -167,6 +167,7 @@ describe("buffer windows", function()
   end)
 
   after_each(function()
+    vim.cmd("silent! tabonly")
     vim.cmd("silent! only")
     vim.cmd.enew()
     for _, handle in ipairs(vim.api.nvim_list_bufs()) do
@@ -196,14 +197,79 @@ describe("buffer windows", function()
   it("closes a buffer opened over another back to it, and that one back to the file", function()
     local win = vim.api.nvim_get_current_win()
     -- Kept: a wiped status is gone once the view replaces it.
-    local status = create("NeogitWindowTestStatus", { bufhidden = "hide" })
-    local view = create("NeogitWindowTestView", { bufhidden = "hide" })
+    local status = create("NeogitWindowTestStatus", { hidden = "keep" })
+    local view = create("NeogitWindowTestView", { hidden = "keep" })
 
     view:close()
     eq(status.handle, vim.api.nvim_win_get_buf(win))
 
     status:close()
     eq(file, vim.api.nvim_win_get_buf(win))
+  end)
+
+  it("closes as replace in a window it was not opened in, keeping a kept buffer", function()
+    local win = vim.api.nvim_get_current_win()
+    local buffer = create("NeogitWindowTestStatus", { kind = "tab", hidden = "keep" })
+    eq("tab", buffer:kind_in(buffer:window()))
+
+    buffer:close()
+    eq(1, #vim.api.nvim_list_tabpages())
+    assert.is_true(buffer:is_valid())
+
+    vim.cmd.buffer(buffer.handle)
+    eq("replace", buffer:kind_in(win))
+
+    buffer:close()
+    eq(1, #vim.api.nvim_list_tabpages())
+    eq(file, vim.api.nvim_win_get_buf(win))
+    assert.is_true(buffer:is_valid())
+  end)
+
+  it("keeps its kind in a window a buffer opened over it returns to", function()
+    local status = create("NeogitWindowTestStatus", { kind = "tab", hidden = "keep" })
+    local win = status:window()
+    local view = create("NeogitWindowTestView", { hidden = "keep" })
+
+    view:close()
+    eq(status.handle, vim.api.nvim_win_get_buf(win))
+    eq("tab", status:kind_in(win))
+
+    status:close()
+    eq(1, #vim.api.nvim_list_tabpages())
+  end)
+
+  it("closes a :split copy of its window, keeping the tab page", function()
+    local buffer = create("NeogitWindowTestView", { kind = "tab" })
+    local tabpage = vim.api.nvim_get_current_tabpage()
+    vim.cmd.split()
+    local copy = vim.api.nvim_get_current_win()
+    eq("split", buffer:kind_in(copy))
+
+    buffer:close()
+    vim.wait(100, function()
+      return not vim.api.nvim_win_is_valid(copy)
+    end)
+    assert.is_false(vim.api.nvim_win_is_valid(copy))
+    eq(1, #vim.api.nvim_tabpage_list_wins(tabpage))
+    eq(2, #vim.api.nvim_list_tabpages())
+  end)
+
+  it("is kept by the option only, not by an explicit bufhidden", function()
+    local kept = create("NeogitWindowTestKept", { hidden = "keep", open = false })
+    assert.is_true(kept:is_kept())
+    assert.is_true(vim.bo[kept.handle].buflisted)
+    local wiped = create("NeogitWindowTestWiped", { hidden = "keep", bufhidden = "wipe", open = false })
+    assert.is_false(wiped:is_kept())
+    assert.is_false(vim.bo[wiped.handle].buflisted)
+
+    -- As the process buffer: closed in the last tab page, deleted, not replaced by an empty one.
+    local buffer = create("NeogitWindowTestProcess", { kind = "tab", bufhidden = "hide", open = false })
+    assert.is_false(buffer:is_kept())
+    buffer:show()
+    vim.cmd("silent! tabonly")
+
+    buffer:close()
+    assert.is_false(vim.api.nvim_buf_is_loaded(buffer.handle))
   end)
 
   it("sets up another window that shows it", function()

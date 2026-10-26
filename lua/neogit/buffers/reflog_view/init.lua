@@ -30,7 +30,12 @@ end
 
 function M:close()
   if self.buffer then
+    -- Kept, it stays this view's buffer: its mappings refer to `self`.
+    local kept = self.buffer:is_kept()
     self.buffer:close()
+    if kept then
+      return
+    end
     self.buffer = nil
   end
 
@@ -54,6 +59,7 @@ function M:open(_)
   self.buffer = Buffer.create {
     name = "NeogitReflogView",
     filetype = "NeogitReflogView",
+    hidden = config.values.hidden_buffers,
     kind = config.values.reflog_view.kind,
     header = self.header,
     scroll_header = true,

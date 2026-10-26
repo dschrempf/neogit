@@ -325,6 +325,10 @@ end
 ---| "author-date"
 ---| "date"
 
+---@alias NeogitHiddenBuffers
+---| "wipe" Wipe a view once no window shows it
+---| "keep" Keep a view, listed, while no window shows it; it works again in whichever window shows it next
+
 ---@alias NeogitHook
 ---| "PreBranchCheckout"
 
@@ -376,6 +380,7 @@ end
 ---@field initial_branch_rename? string Default for rename branch prompt. If not set, the current branch name is used
 ---@field kind? WindowKind The default type of window neogit should open in
 ---@field floating? NeogitConfigFloating The floating window style
+---@field hidden_buffers? NeogitHiddenBuffers What becomes of the status, log, reflog, refs, commit and stash views once no window shows them
 ---@field disable_line_numbers? boolean Whether to disable line numbers
 ---@field disable_relative_line_numbers? boolean Whether to disable line numbers
 ---@field console_timeout? integer Time in milliseconds after a console is created for long running commands
@@ -476,6 +481,7 @@ function M.get_default_values()
       border = "rounded",
     },
     initial_branch_name = "",
+    hidden_buffers = "wipe",
     disable_line_numbers = true,
     disable_relative_line_numbers = true,
     -- The time after which an output console is shown for slow running commands
@@ -1251,6 +1257,18 @@ function M.validate_config()
       validate_type(config.floating.height, "height", "number")
       validate_type(config.floating.style, "style", "string")
       validate_type(config.floating.border, "border", "string")
+    end
+    if
+      validate_type(config.hidden_buffers, "hidden_buffers", "string")
+      and not vim.tbl_contains({ "wipe", "keep" }, config.hidden_buffers)
+    then
+      err(
+        "hidden_buffers",
+        string.format(
+          "Expected `hidden_buffers` to be one of 'wipe' or 'keep', got '%s'",
+          config.hidden_buffers
+        )
+      )
     end
     validate_type(config.disable_line_numbers, "disable_line_numbers", "boolean")
     validate_type(config.disable_relative_line_numbers, "disable_relative_line_numbers", "boolean")

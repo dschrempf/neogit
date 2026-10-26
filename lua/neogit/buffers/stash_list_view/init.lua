@@ -24,8 +24,12 @@ function M.new(stashes)
 end
 
 function M:close()
+  -- Kept, it stays this view's buffer: its mappings refer to `self`.
+  local kept = self.buffer:is_kept()
   self.buffer:close()
-  self.buffer = nil
+  if not kept then
+    self.buffer = nil
+  end
 end
 
 --- Creates a buffer populated with output of `git stash list`
@@ -35,6 +39,7 @@ function M:open()
   self.buffer = Buffer.create {
     name = "NeogitStashView",
     filetype = "NeogitStashView",
+    hidden = config.values.hidden_buffers,
     header = "Stashes (" .. #self.stashes .. ")",
     scroll_header = true,
     kind = config.values.stash.kind,

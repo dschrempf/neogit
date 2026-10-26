@@ -56,7 +56,12 @@ end
 
 function M:close()
   if self.buffer then
+    -- Kept, it stays this view's buffer: its mappings refer to `self`.
+    local kept = self.buffer:is_kept()
     self.buffer:close()
+    if kept then
+      return
+    end
     self.buffer = nil
   end
 
@@ -80,6 +85,7 @@ function M:open()
   self.buffer = Buffer.create {
     name = "NeogitLogView",
     filetype = "NeogitLogView",
+    hidden = config.values.hidden_buffers,
     kind = config.values.log_view.kind,
     context_highlight = false,
     header = self.header,

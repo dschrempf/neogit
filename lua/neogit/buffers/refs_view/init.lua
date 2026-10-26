@@ -37,7 +37,12 @@ end
 
 function M:close()
   if self.buffer then
+    -- Kept, it stays this view's buffer: its mappings refer to `self`.
+    local kept = self.buffer:is_kept()
     self.buffer:close()
+    if kept then
+      return
+    end
     self.buffer = nil
   end
 
@@ -93,12 +98,26 @@ function M:open()
   self.buffer = Buffer.create {
     name = "NeogitRefsView",
     filetype = "NeogitRefsView",
+    hidden = config.values.hidden_buffers,
     kind = config.values.refs_view.kind,
     context_highlight = false,
     on_detach = function()
       Watcher.instance(self.root):unregister(self)
       self.buffer = nil
     end,
+    autocmds = {
+      -- After the first window: `after` covers that one.
+      ["BufWinEnter"] = function()
+        Watcher.instance(self.root):register(self)
+        a.void(function()
+          self:redraw()
+        end)()
+      end,
+      -- The last window stops showing it.
+      ["BufWinLeave"] = function()
+        Watcher.instance(self.root):unregister(self)
+      end,
+    },
     mappings = {
       v = {
         [popups.mapping_for("CherryPickPopup")] = popups.open("cherry_pick", function(p)

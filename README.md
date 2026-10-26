@@ -237,6 +237,9 @@ neogit.setup {
     style = "minimal",
     border = "rounded",
   },
+  -- What becomes of the status, log, reflog, refs, commit and stash views once no window shows them:
+  -- "wipe" them, or "keep" them, listed, to show them again (e.g. with `:buffer` or `<C-o>`)
+  hidden_buffers = "wipe",
   -- Disable line numbers
   disable_line_numbers = true,
   -- Disable relative line numbers

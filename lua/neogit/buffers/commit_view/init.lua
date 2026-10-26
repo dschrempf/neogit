@@ -79,7 +79,12 @@ end
 --- Closes the CommitViewBuffer
 function M:close()
   if self.buffer then
+    -- Kept, it stays this view's buffer: its mappings refer to `self`.
+    local kept = self.buffer:is_kept()
     self.buffer:close()
+    if kept then
+      return
+    end
     self.buffer = nil
   end
 
@@ -233,12 +238,13 @@ function M:open(kind)
   self.buffer = Buffer.create {
     name = "NeogitCommitView",
     filetype = "NeogitCommitView",
+    hidden = config.values.hidden_buffers,
     kind = kind,
     status_column = not config.values.disable_signs and "" or nil,
     context_highlight = not config.values.disable_context_highlighting and config.values.log_pager == nil,
     autocmds = {
       ["WinLeave"] = function()
-        if self.buffer and self.buffer.kind == "floating" then
+        if self.buffer and self.buffer:kind_in(api.nvim_get_current_win()) == "floating" then
           self:close()
         end
       end,

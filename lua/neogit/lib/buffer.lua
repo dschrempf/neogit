@@ -18,8 +18,10 @@ local Path = require("neogit.lib.path")
 ---@field ui Ui
 ---@field kind string
 ---@field name string
+---@field kept boolean whether `create` chose to keep the buffer once no window shows it
 local Buffer = {
   kind = "split",
+  kept = false,
 }
 Buffer.__index = Buffer
 
@@ -27,23 +29,28 @@ Buffer.__index = Buffer
 ---@field buf integer the buffer the window showed before
 ---@field cwd string the current directory then
 
--- Window variable: by buffer handle, as a string, where closing that buffer returns the window to.
+-- Window variables, by buffer handle as a string.
+-- Where closing that buffer returns the window to.
 local RETURN_TARGETS = "neogit_return_targets"
+-- The kind of window `show` opened for that buffer.
+local KINDS = "neogit_kinds"
 
+---@param var string
 ---@param win integer
 ---@param handle integer
----@return BufferReturnTarget|nil
-local function return_target(win, handle)
-  return (vim.w[win][RETURN_TARGETS] or {})[tostring(handle)]
+---@return any
+local function window_entry(var, win, handle)
+  return (vim.w[win][var] or {})[tostring(handle)]
 end
 
+---@param var string
 ---@param win integer
 ---@param handle integer
----@param target BufferReturnTarget|nil
-local function set_return_target(win, handle, target)
-  local targets = vim.w[win][RETURN_TARGETS] or {}
-  targets[tostring(handle)] = target
-  vim.w[win][RETURN_TARGETS] = targets
+---@param value any
+local function set_window_entry(var, win, handle, value)
+  local entries = vim.w[win][var] or {}
+  entries[tostring(handle)] = value
+  vim.w[win][var] = entries
 end
 
 -- By buffer handle: its header floats, shared by every `Buffer` for that handle until it unloads.
@@ -74,7 +81,7 @@ function Buffer:new(handle)
     handle = handle,
     header_windows = header_windows[handle] or {},
     border = nil,
-    kind = nil, -- how the buffer was opened. For more information look at the create function
+    kind = nil, -- how `show` opens the buffer; `kind_in` tells how a window shows it
     name = nil,
     namespaces = {
       default = api.nvim_create_namespace("neogit-buffer-" .. handle),
@@ -303,27 +310,31 @@ function Buffer:cursor_line()
 end
 
 --- Record, from `BufWinEnter`, the buffer the current window showed before this one.
+---@return boolean returned true where the window returns to this buffer from one opened over it
 function Buffer:record_return_target()
   local win = api.nvim_get_current_win()
   local previous = fn.bufnr("#")
   if is_autocmd_window(win) or previous == -1 or previous == self.handle then
-    return
+    return false
   end
 
   -- Closing a buffer opened over this one: this one still returns where it did.
-  local over = return_target(win, previous)
+  ---@type BufferReturnTarget|nil
+  local over = window_entry(RETURN_TARGETS, win, previous)
   if over and over.buf == self.handle then
-    return
+    return true
   end
 
-  set_return_target(win, self.handle, { buf = previous, cwd = vim.uv.cwd() })
+  set_window_entry(RETURN_TARGETS, win, self.handle, { buf = previous, cwd = vim.uv.cwd() })
+  return false
 end
 
 --- Show in WIN the buffer it showed before this one, in the directory it had then.
 ---@param win integer
 ---@return boolean shown false where there is none
 function Buffer:return_from(win)
-  local target = return_target(win, self.handle)
+  ---@type BufferReturnTarget|nil
+  local target = window_entry(RETURN_TARGETS, win, self.handle)
   if not target then
     return false
   end
@@ -335,10 +346,26 @@ function Buffer:return_from(win)
 
   -- Only now: showing the target reads it (`record_return_target`).
   if api.nvim_win_is_valid(win) then
-    set_return_target(win, self.handle, nil)
+    set_window_entry(RETURN_TARGETS, win, self.handle, nil)
   end
 
   return shown
+end
+
+--- How WIN shows the buffer: as the kind `show` opened it, else as "replace" where it has a return target (e.g.
+--- after `:buffer`), else as "split" (e.g. a `:split` copy).
+---@param win integer
+---@return string
+function Buffer:kind_in(win)
+  return window_entry(KINDS, win, self.handle)
+    or (window_entry(RETURN_TARGETS, win, self.handle) and "replace")
+    or "split"
+end
+
+--- Whether the buffer survives once no window shows it.
+---@return boolean
+function Buffer:is_kept()
+  return self.kept and self:is_valid()
 end
 
 function Buffer:close(force)
@@ -346,16 +373,27 @@ function Buffer:close(force)
     force = false
   end
 
-  if self.kind == "replace" then
-    local win = self:window()
-    if win and not self:return_from(win) then
+  local win = self:window()
+  if not win then
+    return
+  end
+
+  local kind = self:kind_in(win)
+  -- The last tab page cannot close, and `bd!` would unload a kept buffer.
+  if kind == "tab" and #api.nvim_list_tabpages() == 1 and self:is_kept() then
+    kind = "replace"
+  end
+
+  if kind == "replace" then
+    if not self:return_from(win) then
       api.nvim_win_call(win, vim.cmd.enew)
     end
     return
   end
 
-  if self.kind == "tab" then
-    local ok, _ = pcall(vim.cmd, "tabclose")
+  if kind == "tab" then
+    local tabpage = api.nvim_tabpage_get_number(api.nvim_win_get_tabpage(win))
+    local ok, _ = pcall(vim.cmd, "tabclose " .. tabpage)
     if not ok and #api.nvim_list_tabpages() == 1 then
       ok, _ = pcall(vim.cmd, "bd! " .. self.handle)
     end
@@ -367,28 +405,22 @@ function Buffer:close(force)
     return
   end
 
-  if api.nvim_buf_is_valid(self.handle) then
-    local winnr = fn.bufwinnr(self.handle)
-    if winnr ~= -1 then
-      local winid = fn.win_getid(winnr)
-      vim.schedule_wrap(util.safe_win_close)(winid, force)
-    else
-      vim.schedule_wrap(api.nvim_buf_delete)(self.handle, { force = force })
-    end
-  end
+  vim.schedule_wrap(util.safe_win_close)(win, force)
 end
 
 function Buffer:hide()
-  if not self:focus() then
+  local win = self:focus()
+  if not win then
     return
   end
 
-  if self.kind == "tab" then
+  local kind = self:kind_in(win)
+  if kind == "tab" then
     -- `silent!` as this might throw errors if 'hidden' is disabled.
     vim.cmd("silent! 1only")
     vim.cmd("try | tabn # | catch /.*/ | tabp | endtry")
-  elseif self.kind == "replace" then
-    self:return_from(api.nvim_get_current_win())
+  elseif kind == "replace" then
+    self:return_from(win)
   else
     util.safe_win_close(0, true)
   end
@@ -515,6 +547,7 @@ function Buffer:show()
     self.kind = "floating"
     win = open()
   end
+  set_window_entry(KINDS, win, self.handle, self.kind)
 
   -- Workaround UFO getting folds wrong.
   if package.loaded["ufo"] then
@@ -830,7 +863,8 @@ end
 ---@field name string
 ---@field kind string
 ---@field filetype string|nil
----@field bufhidden string|nil
+---@field hidden NeogitHiddenBuffers|nil "keep": the buffer, listed, survives once no window shows it
+---@field bufhidden string|nil overrides `hidden`
 ---@field header string|nil
 ---@field scroll_header boolean|nil
 ---@field buftype string|nil|boolean
@@ -881,7 +915,9 @@ function Buffer.create(config)
   logger.debug("[BUFFER:" .. buffer.handle .. "] Setting buffer options")
   buffer:set_buffer_option("swapfile", false)
   buffer:set_buffer_option("modeline", false)
-  buffer:set_buffer_option("bufhidden", config.bufhidden or "wipe")
+  buffer.kept = config.hidden == "keep" and (config.bufhidden == nil or config.bufhidden == "hide")
+  buffer:set_buffer_option("bufhidden", config.bufhidden or (buffer.kept and "hide") or "wipe")
+  buffer:set_buffer_option("buflisted", buffer.kept)
   buffer:set_buffer_option("modifiable", config.modifiable or false)
   buffer:set_buffer_option("modified", config.modifiable or false)
   buffer:set_buffer_option("readonly", config.readonly or false)
@@ -927,7 +963,10 @@ function Buffer.create(config)
 
   api.nvim_create_autocmd("BufWinEnter", {
     callback = function()
-      buffer:record_return_target()
+      -- `show` records the kind after this, for a window it opens.
+      if not buffer:record_return_target() then
+        set_window_entry(KINDS, api.nvim_get_current_win(), buffer.handle, nil)
+      end
     end,
     buffer = buffer.handle,
     group = buffer.autocmd_group,
