@@ -15,6 +15,7 @@ class NeovimClient # rubocop:disable Metrics/ClassLength
 
   def setup(neogit_config) # rubocop:disable Metrics/MethodLength
     @instance = attach_child
+    @pid = evaluate "getpid()"
 
     # Sets up the runtimepath
     runtime_dependencies.each do |dep|
@@ -39,13 +40,11 @@ class NeovimClient # rubocop:disable Metrics/ClassLength
     @columns = evaluate "&columns"
   end
 
+  # Nvim exits only after its jobs have exited, so no git process writes into the
+  # example's repository while it is removed.
   def teardown
-    if @mode == :tcp
-      system("kill -9 #{@pid}")
-      @pid = nil
-    end
-
-    # @instance.shutdown # Seems to hang sometimes
+    quit unless @pid.nil?
+    @pid = nil
     @instance = nil
   end
 
@@ -201,13 +200,34 @@ class NeovimClient # rubocop:disable Metrics/ClassLength
 
   private
 
+  def quit
+    Timeout.timeout(5) do
+      begin
+        @instance.command("qa!")
+      rescue Neovim::Session::Disconnected
+        nil
+      end
+
+      sleep 0.01 while alive?
+    end
+  rescue Timeout::Error
+    Process.kill("KILL", @pid)
+  end
+
+  def alive?
+    Process.kill(0, @pid)
+    true
+  rescue Errno::ESRCH
+    false
+  end
+
   def attach_pipe
     Neovim.attach_child(["nvim", "--embed", "--clean", "--headless"])
   end
 
   def attach_tcp
-    @pid = spawn("nvim", "--embed", "--headless", "--clean", "--listen", "localhost:9999")
-    Process.detach(@pid)
+    pid = spawn("nvim", "--embed", "--headless", "--clean", "--listen", "localhost:9999")
+    Process.detach(pid)
 
     attempts = 0
     loop do
